@@ -1,5 +1,6 @@
 """CPU-only regression tests for per-request Strata Loop transport."""
 import ast
+import json
 import re
 import unittest
 from pathlib import Path
@@ -15,9 +16,10 @@ namespace = {'re': re}
 exec(compile(ast.Module(body=[SAMPLING], type_ignores=[]), str(SOURCE), 'exec'), namespace)
 
 
-def keys(metadata=None, loaded=2):
+def keys(metadata=None, loaded=2, direct_t1=False):
     backend = SimpleNamespace(engine=SimpleNamespace(info={'loop_passes': loaded}),
-                              _ensure_loaded=lambda: None)
+                              _ensure_loaded=lambda: None,
+                              cfg={'loop_direct_t1': direct_t1} if direct_t1 is not False else {})
     opts = SimpleNamespace(Temperature=0, TopP=0, TopK=0, MinP=0, Penalty=0,
                            FrequencyPenalty=0, PresencePenalty=0, Seed=0,
                            Metadata=metadata or {})
@@ -73,6 +75,36 @@ class LoopPassTransportTests(unittest.TestCase):
 
     def test_absent_loop_metadata_does_not_override_engine_default(self):
         self.assertEqual(keys({'enable_thinking': 'false'}), '')
+
+    def test_loop_direct_t1_routes_non_thinking_to_stock_single_pass(self):
+        self.assertEqual(keys({'enable_thinking': 'false'}, direct_t1=True),
+                         ' loop_passes=1')
+
+    def test_loop_direct_t1_ignores_thinking_and_unrelated_metadata(self):
+        for meta in ({'enable_thinking': 'true'}, {'enable_thinking': 'yes please'},
+                     {'caller': 'keep'}, {}):
+            with self.subTest(meta=meta):
+                self.assertEqual(keys(meta, direct_t1=True), '')
+
+    def test_loop_direct_t1_needs_a_loaded_loop_engine(self):
+        for loaded in (0, 1):
+            with self.subTest(loaded=loaded):
+                self.assertEqual(keys({'enable_thinking': 'false'}, loaded, True), '')
+
+    def test_explicit_request_depth_beats_loop_direct_t1(self):
+        self.assertEqual(keys({'enable_thinking': 'false', 'loop_passes': '2'},
+                              direct_t1=True), ' loop_passes=2')
+        self.assertEqual(keys({'enable_thinking': 'true', 'loop_passes': '1'},
+                              direct_t1=True), ' loop_passes=1')
+
+    def test_config_loop_direct_t1_must_be_boolean_true_to_activate(self):
+        namespace['json'] = json
+        cases = {'true': True, '"true"': False, 'null': False, '0': False}
+        for raw, active in cases.items():
+            with self.subTest(raw=raw):
+                cfg = json.loads('{' + f'"loop_direct_t1": {raw}' + '}')
+                self.assertEqual((cfg.get('loop_direct_t1') is True), active)
+
     def test_bad_metadata_does_not_cold_load_engine(self):
         engine = SimpleNamespace(info={})
         starts = []

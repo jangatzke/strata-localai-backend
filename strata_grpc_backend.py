@@ -1558,10 +1558,11 @@ class StrataBackend(pb_grpc.BackendServicer):
             keys += " penalty_last_n=64"
         if o.Seed > 0:
             keys += f" seed={int(o.Seed)}"
-        # LocalAI's PredictOptions.Metadata is a string map. Only this explicitly
-        # supported request key becomes a Strata wire key; never interpolate
+        # LocalAI's PredictOptions.Metadata is a string map. Only these explicitly
+        # supported request keys become Strata wire keys; never interpolate
         # arbitrary client metadata into the engine command.
-        loop_passes = (getattr(o, "Metadata", None) or {}).get("loop_passes")
+        metadata = getattr(o, "Metadata", None) or {}
+        loop_passes = metadata.get("loop_passes")
         if loop_passes is not None:
             if not isinstance(loop_passes, str) or not re.fullmatch(r"[1-9][0-9]*", loop_passes):
                 raise ValueError("loop_passes must be a positive decimal string")
@@ -1570,6 +1571,12 @@ class StrataBackend(pb_grpc.BackendServicer):
             if int(loop_passes) not in ((1, loaded) if loaded >= 2 else (1,)):
                 raise ValueError("loop_passes must be 1 or the loaded engine's loop_passes")
             keys += f" loop_passes={int(loop_passes)}"
+        elif self.cfg.get("loop_direct_t1") is True and metadata.get("enable_thinking") == "false":
+            # --loop-direct-t1 semantics (Strata server.py): a non-thinking request
+            # runs the stock single-pass path unless it set loop_passes itself.
+            self._ensure_loaded()  # INFO loop_passes is only known after READY.
+            if int((self.engine.info or {}).get("loop_passes") or 0) >= 2:
+                keys += " loop_passes=1"
         return keys
 
     def _generate(self, ids, max_new, keys, embeddings=None, check_active=None,
@@ -1692,7 +1699,7 @@ class StrataBackend(pb_grpc.BackendServicer):
                 "with an error message or prose."
             )
             retry_hint = ''
-            for attempt in range(retry_count, 3):
+            for attempt in range(retry_count, 4):
                 check_active()
                 published = False
                 try:
@@ -1719,12 +1726,12 @@ class StrataBackend(pb_grpc.BackendServicer):
                 except ToolFormatError as exc:
                     # A visible partial turn cannot be erased or replayed.
                     # Pure tool turns still retry privately as before.
-                    if published or attempt == 2:
+                    if published or attempt == 3:
                         raise
                     detail = str(exc)
                     retry_hint = ('\nValidation feedback: ' + detail
                                   if detail.startswith('Tool call rejected: ') else '')
-                    print(f"[strata-backend] regenerating rejected turn ({attempt + 1}/2)",
+                    print(f"[strata-backend] regenerating rejected turn ({attempt + 1}/3)",
                           flush=True)
                     continue
                 check_active()
