@@ -18,6 +18,18 @@ OpenAI-compatible client
 
 The example defaults to **`parallel: 1`**, the serial `GEN`/`GENI` path. Set top-level `"parallel": N` (2–8) to use `GEN`/`GENI` when alone with STOP/DONE promotion on contention, then N request slots using `BGEN`/`BGENI`, `BADM`, `BT`, `BDONE` and slot-scoped `BSTOP`. A promoted request resumes with its original prompt plus generated IDs and its remaining token budget. Once all active requests finish, the next lone request uses GEN again; a request already decoding in a batch slot does not migrate back to solo mid-stream. Engines without STOP capability retain the BGEN-only path. The bridge adds `--batch N` unless engine arguments already contain `--batch`/`--slots` syntax; explicit engine arguments are preserved. On startup it requires `INFO batch_slots` to be at least N: Strata can reduce the effective count when VRAM is insufficient, in which case the bridge fails closed rather than dispatching requests to nonexistent slots. Reduce N and restart the bridge if that happens. Values outside 1–8 are rejected. Two or more slots do not guarantee as many active decoders during every phase: admission/prefill is serialized, and the engine may finish an admission via its legacy compatibility path. Each slot consumes memory, and even an individual request can become slower at higher configured N; choose N based on Strata's reported capacity and measured workload. Changing N requires a bridge service restart, not only an engine reload.
 
+### Per-request Loop depth (Strata v0.2.28)
+
+The bridge accepts only `PredictOptions.Metadata["loop_passes"]` as a decimal string. Example LocalAI chat body:
+
+```json
+{"model":"qwen3.8-flash-next-strata","messages":[{"role":"user","content":"Hi"}],"metadata":{"loop_passes":"1"}}
+```
+
+This produces `GEN <max_new> loop_passes=1 <ids>` (also `GENI`, adaptive `BGEN`/`BGENI`); omission preserves the engine's default loaded depth. Value `1` selects stock single-pass, and a second value is permitted only if it matches the engine's `INFO loop_passes=N` after READY. An engine without a loaded Loop accepts only `1`. Invalid values fail before any engine command; other metadata is never inserted into the command. This **does not** change the bridge's independent JSON `parallel` setting or the model's startup `--loop-adapter` / `--loop-passes` flags. Do not equate parallel request slots with Loop depth.
+
+The installed gRPC proto has a generic string-map `Metadata` (field 52), **not** a native `loop_passes` field. In the reviewed LocalAI source at `3d63736`, `OpenAIRequest.Metadata` maps JSON `metadata` to `RequestMetadata` in `core/http/middleware/request.go`, `gRPCPredictOpts` includes that map, and `core/backend/llm.go` merges it into the gRPC request. Therefore the metadata envelope is the safe transport **if the installed LocalAI build follows that path**; verify by capturing a test request's resulting bridge command before relying on it. A top-level `"loop_passes":1` is not a field of `PredictionOptions`/`OpenAIRequest` in that revision, and has no explicit mapping to gRPC, so it may be discarded by LocalAI before the bridge can see it. If the client must send top-level `loop_passes`, change LocalAI (not the bridge proto): add a typed, validated request field to `core/schema/prediction.go`, map it into `RequestMetadata["loop_passes"]` in `core/http/middleware/request.go` with explicit precedence over or rejection of a conflicting metadata value, and test JSON → middleware → `gRPCPredictOpts` → backend for both chat and streaming. Keep values as decimal strings in the metadata map. Do not embed controls in prompts, change tool schemas, or reuse `Batch` (request slots) for Loop depth.
+
 ## Files
 
 | File | Purpose |
@@ -28,7 +40,7 @@ The example defaults to **`parallel: 1`**, the serial `GEN`/`GENI` path. Set top
 | `strata-backend.example.json` | Host-specific HIP/IQ3_S example, including CPU vision |
 | `run.sh`, `strata-localai-backend.service` | Launcher and hardened systemd example using `stratal` |
 | `test_parser.py`, `test_recovery.py` | Deterministic parser, streaming and bounded-recovery regressions |
-| `test_batch.py`, `test_vision.py`, `test_lifecycle.py` | Batch routing, image protocol, cleanup/cancellation and shutdown regressions |
+| `test_batch.py`, `test_vision.py`, `test_lifecycle.py`, `test_loop_passes.py` | Batch routing, image protocol, cleanup/cancellation, Loop metadata transport and shutdown regressions |
 | `test_recovery_grpc.py` | CPU-only real-gRPC recovery/exhaustion fixtures |
 | `test_live_stream.py`, `test_live_history.py` | Live LocalAI probes; generated calls are never executed |
 
@@ -86,7 +98,7 @@ Generate the protobuf stubs and install requirements first. Run CPU regressions 
 ```bash
 ./venv/bin/python -m unittest -q \
   test_parser test_recovery test_batch test_vision test_lifecycle \
-  test_serial_ownership test_adaptive test_rejected_capture
+  test_serial_ownership test_adaptive test_rejected_capture test_loop_passes
 ./venv/bin/python test_recovery_grpc.py
 ./venv/bin/python -m py_compile strata_grpc_backend.py
 ```

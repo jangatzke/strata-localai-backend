@@ -1558,6 +1558,18 @@ class StrataBackend(pb_grpc.BackendServicer):
             keys += " penalty_last_n=64"
         if o.Seed > 0:
             keys += f" seed={int(o.Seed)}"
+        # LocalAI's PredictOptions.Metadata is a string map. Only this explicitly
+        # supported request key becomes a Strata wire key; never interpolate
+        # arbitrary client metadata into the engine command.
+        loop_passes = (getattr(o, "Metadata", None) or {}).get("loop_passes")
+        if loop_passes is not None:
+            if not isinstance(loop_passes, str) or not re.fullmatch(r"[1-9][0-9]*", loop_passes):
+                raise ValueError("loop_passes must be a positive decimal string")
+            self._ensure_loaded()  # INFO loop_passes is only known after READY.
+            loaded = int((self.engine.info or {}).get("loop_passes") or 0)
+            if int(loop_passes) not in ((1, loaded) if loaded >= 2 else (1,)):
+                raise ValueError("loop_passes must be 1 or the loaded engine's loop_passes")
+            keys += f" loop_passes={int(loop_passes)}"
         return keys
 
     def _generate(self, ids, max_new, keys, embeddings=None, check_active=None,
