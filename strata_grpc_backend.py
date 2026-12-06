@@ -59,6 +59,10 @@ class ToolFormatError(RuntimeError):
     """A tool-enabled turn failed closed before any calls were published."""
 
 
+class ZeroTokenStopError(RuntimeError):
+    """The engine ended at its first token; retrying the same prompt is unsafe."""
+
+
 def _capture_rejected_tool(cfg, block, reason, tool_specs, tool_required):
     """Opt-in, expiring raw evidence in a private file, never in journald.
 
@@ -1699,7 +1703,8 @@ class StrataBackend(pb_grpc.BackendServicer):
                 "with an error message or prose."
             )
             retry_hint = ''
-            for attempt in range(retry_count, 4):
+            max_attempts = 2  # initial generation plus one private corrective attempt
+            for attempt in range(retry_count, max_attempts):
                 check_active()
                 published = False
                 try:
@@ -1726,12 +1731,12 @@ class StrataBackend(pb_grpc.BackendServicer):
                 except ToolFormatError as exc:
                     # A visible partial turn cannot be erased or replayed.
                     # Pure tool turns still retry privately as before.
-                    if published or attempt == 3:
+                    if published or attempt == max_attempts - 1:
                         raise
                     detail = str(exc)
                     retry_hint = ('\nValidation feedback: ' + detail
                                   if detail.startswith('Tool call rejected: ') else '')
-                    print(f"[strata-backend] regenerating rejected turn ({attempt + 1}/3)",
+                    print(f"[strata-backend] regenerating rejected turn ({attempt + 1}/{max_attempts - 1})",
                           flush=True)
                     continue
                 check_active()
@@ -2000,6 +2005,8 @@ class StrataBackend(pb_grpc.BackendServicer):
                             self.engine.stop()
                             self.engine.drain()
                         generation_complete = True
+                        if tok_idx == 0:
+                            raise ZeroTokenStopError("BRIDGE_ZERO_TOKEN_STOP: first token ended the turn")
                         break
                     tok_idx += 1
                     # Incremental decoders receive NEW bytes exactly once.
@@ -2151,12 +2158,22 @@ class StrataBackend(pb_grpc.BackendServicer):
                     else ''.join(text_parts))
             return pb.Reply(message=text.encode("utf-8"), tokens=tokens,
                             prompt_tokens=prompt_tokens, chat_deltas=chat_deltas)
+        except ZeroTokenStopError as e:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+        except ToolFormatError as e:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION,
+                          'BRIDGE_TOOL_TURN_EXHAUSTED: ' + str(e))
         except Exception as e:
             context.abort(grpc.StatusCode.INTERNAL, str(e))
 
     def PredictStream(self, request, context):
         try:
             yield from self._stream(request, context=context)
+        except ZeroTokenStopError as e:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+        except ToolFormatError as e:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION,
+                          'BRIDGE_TOOL_TURN_EXHAUSTED: ' + str(e))
         except Exception as e:
             context.abort(grpc.StatusCode.INTERNAL, str(e))
 

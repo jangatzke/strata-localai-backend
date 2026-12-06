@@ -265,10 +265,10 @@ class ToolCallStreamParserTests(unittest.TestCase):
                 self.assertNotIn('DO-NOT-RUN', ''.join(probe.prompts))
                 self.assertIn('Retry', probe.prompts[1])
 
-        probe = Probe([invalid, invalid, invalid])
+        probe = Probe([invalid] * 2)
         with self.assertRaisesRegex(RuntimeError, 'tool turn'):
             list(ns['_stream'](probe, opts))
-        self.assertEqual(len(probe.prompts), 3, 'never retry without a bound')
+        self.assertEqual(len(probe.prompts), 2, 'never retry without a bound')
 
         probe = Probe([valid + invalid])
         replies = list(ns['_stream'](probe, opts))

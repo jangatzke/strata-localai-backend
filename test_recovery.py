@@ -16,13 +16,13 @@ SOURCE = Path(__file__).with_name('strata_grpc_backend.py')
 MODULE = ast.parse(SOURCE.read_text())
 backend = next(n for n in MODULE.body if isinstance(n, ast.ClassDef) and n.name == 'StrataBackend')
 nodes = [n for n in MODULE.body if getattr(n, 'name', '') in
-         ('_native_tool_history', 'ToolFormatError', 'ToolCallStreamParser', '_tool_system_block', '_generation_limit')]
+         ('_native_tool_history', 'ToolFormatError', 'ZeroTokenStopError', 'ToolCallStreamParser', '_tool_system_block', '_generation_limit')]
 nodes += [n for n in backend.body if getattr(n, 'name', '') in ('_stream', 'Predict', 'PredictStream')]
 PB = SimpleNamespace(Reply=lambda **kw: SimpleNamespace(**kw),
                      ChatDelta=lambda **kw: SimpleNamespace(**kw),
                      ToolCallDelta=lambda **kw: SimpleNamespace(**kw))
 NS = dict(json=json, re=re, codecs=codecs, time=time, uuid=uuid, pb=PB,
-          grpc=SimpleNamespace(StatusCode=SimpleNamespace(INTERNAL='INTERNAL')),
+          grpc=SimpleNamespace(StatusCode=SimpleNamespace(INTERNAL='INTERNAL', FAILED_PRECONDITION='FAILED_PRECONDITION')),
           EngineError=RuntimeError,
           IM_START='<|' + 'im_start' + '|>', IM_END='<|' + 'im_end' + '|>')
 exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), 'exec'), NS)
@@ -126,7 +126,7 @@ class RecoveryTests(unittest.TestCase):
                 'required': ['path', 'indentation']}}}])
         invalid = ('<tool_call><function=read_file><parameter=path>'
                    'PRIVATE-PATH</parameter></function></tool_call>')
-        p = Probe([invalid] * 3, size=13)
+        p = Probe([invalid] * 2, size=13)
         p.cfg = {'tool_call_format': 'native_xml', 'stream_tool_text': True}
         ctx = Context()
         published = []
@@ -134,7 +134,7 @@ class RecoveryTests(unittest.TestCase):
             for reply in p.PredictStream(options(tools), ctx):
                 published.append(reply)
         self.assertEqual(published, [])
-        self.assertEqual(len(p.prompts), 3)
+        self.assertEqual(len(p.prompts), 2)
         self.assertIn('read_file: missing required parameter indentation', ctx.details)
         self.assertNotIn('PRIVATE-PATH', ctx.details)
 
@@ -205,27 +205,37 @@ class RecoveryTests(unittest.TestCase):
 
     def test_echo_after_invalid_attempt_is_not_a_successful_final_answer(self):
         p = Probe([INVALID, ERROR, VALID])
-        calls, text = flatten(list(p.PredictStream(options(), Context())))
-        self.assertEqual(len(p.prompts), 3)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(text, '')
+        ctx = Context()
+        with self.assertRaises(RpcAborted):
+            list(p.PredictStream(options(), ctx))
+        self.assertEqual(len(p.prompts), 2)
+        self.assertIn('BRIDGE_TOOL_TURN_EXHAUSTED', ctx.details)
+    def test_bad_tool_turn_stops_after_one_corrective_attempt(self):
+        p = Probe([INVALID, INVALID, VALID])
+        ctx = Context()
+        with self.assertRaises(RpcAborted):
+            list(p.PredictStream(options(), ctx))
+        self.assertEqual(len(p.prompts), 2)
+        self.assertIn('BRIDGE_TOOL_TURN_EXHAUSTED', ctx.details)
+
     def test_exhausted_stream_is_rpc_error_without_published_output(self):
-        p = Probe(['Failed preamble.\n' + INVALID] * 3)
+        p = Probe(['Failed preamble.\n' + INVALID] * 4)
         ctx = Context()
         published = []
         with self.assertRaises(RpcAborted):
             for reply in p.PredictStream(options(), ctx):
                 published.append(reply)
         self.assertEqual(published, [])
-        self.assertEqual(len(p.prompts), 3)
-        self.assertEqual(ctx.code, 'INTERNAL')
+        self.assertEqual(len(p.prompts), 2)
+        self.assertEqual(ctx.code, 'FAILED_PRECONDITION')
+        self.assertIn('BRIDGE_TOOL_TURN_EXHAUSTED', ctx.details)
         self.assertNotIn('PRIVATE-PARTIAL', ctx.details)
     def test_exhausted_predict_is_rpc_error_not_rejection_content(self):
-        p = Probe([INVALID] * 3)
+        p = Probe([INVALID] * 4)
         ctx = Context()
         with self.assertRaises(RpcAborted):
             p.Predict(options(), ctx)
-        self.assertEqual(len(p.prompts), 3)
+        self.assertEqual(len(p.prompts), 2)
     def test_valid_call_is_published_once_even_with_invalid_neighbor(self):
         for raw in (VALID + INVALID, INVALID + '</tool_call>' + VALID):
             p = Probe([raw])
@@ -289,6 +299,19 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(json.loads(calls[0].arguments), expected)
                 self.assertEqual(text, '')
+
+    def test_first_token_stop_fails_fast_without_regeneration(self):
+        p = Probe([VALID, VALID])
+        p.stop_ids = {99}
+        def first_stop(*args):
+            yield 99
+        p._generate = first_stop
+        ctx = Context()
+        with self.assertRaises(RpcAborted):
+            list(p.PredictStream(options(), ctx))
+        self.assertEqual(len(p.prompts), 1)
+        self.assertEqual(ctx.code, 'FAILED_PRECONDITION')
+        self.assertIn('BRIDGE_ZERO_TOKEN_STOP', ctx.details)
 
     def test_empty_tool_enabled_turn_is_regenerated(self):
         p = Probe(['', VALID])

@@ -202,7 +202,7 @@ class LifecycleTests(unittest.TestCase):
             def __exit__(self, *args):
                 self.release()
                 self.releases += 1
-                if self.releases == 3:
+                if self.releases == 2:
                     third_attempt.set()
                     admitted.wait(2)
         b.gen_lock = Semaphore(1)
@@ -211,7 +211,7 @@ class LifecycleTests(unittest.TestCase):
         def send(line):
             b.engine.commands.append(line)
             b.engine.lines.put('T 5')
-            if len(b.engine.commands) <= 3:
+            if len(b.engine.commands) <= 2:
                 b.engine.lines.put('T 7')
                 b.engine.lines.put('DONE')
             else:

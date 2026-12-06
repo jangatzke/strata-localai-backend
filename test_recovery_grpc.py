@@ -13,20 +13,20 @@ class Backend(fixture.Probe, rpc.BackendServicer):
 results = []
 collision = '<tool_call><function=terminal><parameter=command>\nA</parameter></function></tool_call>B\n</parameter></function></tool_call>'
 for name, streaming, responses, should_error in (
-    ('stream_recovery', True, [fixture.INVALID, fixture.ERROR, fixture.VALID], False),
+    ('stream_recovery', True, [fixture.INVALID, fixture.VALID], False),
     ('predict_recovery', False, ['Preamble.\n' + fixture.INVALID, fixture.VALID], False),
     ('stream_empty_recovery', True, ['', fixture.VALID], False),
-    ('predict_empty_exhaustion', False, [''] * 3, True),
-    ('stream_exhaustion', True, [fixture.INVALID] * 3, True),
-    ('predict_exhaustion', False, [fixture.INVALID] * 3, True),
+    ('predict_empty_exhaustion', False, [''] * 2, True),
+    ('stream_exhaustion', True, [fixture.INVALID] * 2, True),
+    ('predict_exhaustion', False, [fixture.INVALID] * 2, True),
     ('native_stream_collision_recovery', True, [collision, fixture.VALID], False),
     ('native_predict_collision_recovery', False, [collision, fixture.VALID], False),
-    ('native_stream_collision_exhaustion', True, [collision] * 3, True),
-    ('native_predict_collision_exhaustion', False, [collision] * 3, True),
+    ('native_stream_collision_exhaustion', True, [collision] * 2, True),
+    ('native_predict_collision_exhaustion', False, [collision] * 2, True),
     ('progressive_text_before_tool', True, ['An explanation. ' + fixture.VALID], False),
     ('progressive_empty_retry', True, ['STOP\n' + fixture.INVALID, fixture.VALID], False),
     ('progressive_orphan_retry', True, ['</tool_call>', fixture.VALID], False),
-    ('progressive_bad_neighbor_exhaustion', True, [fixture.VALID + '</tool_call>'] * 3, True),
+    ('progressive_bad_neighbor_exhaustion', True, [fixture.VALID + '<|im_end|>'] * 2, True),
 ):
     backend = Backend(responses, size=7)
     if name.startswith('native_'):
@@ -53,7 +53,7 @@ for name, streaming, responses, should_error in (
             except grpc.RpcError as exc:
                 status = exc.code()
             if should_error:
-                assert status == grpc.StatusCode.INTERNAL and not replies, (name, status)
+                assert status == grpc.StatusCode.FAILED_PRECONDITION and not replies, (name, status)
             else:
                 assert status is None, (name, status)
                 calls = [t for reply in replies for d in reply.chat_deltas for t in d.tool_calls]
@@ -66,7 +66,7 @@ for name, streaming, responses, should_error in (
                     text_idx = next(i for i, r in enumerate(replies) if any(d.content for d in r.chat_deltas))
                     tool_idx = next(i for i, r in enumerate(replies) if any(d.tool_calls for d in r.chat_deltas))
                     assert text_idx < tool_idx, name
-            assert len(backend.prompts) <= 3
+            assert len(backend.prompts) <= 2
             record = {'fixture': name, 'passed': True, 'attempts': len(backend.prompts),
                       'grpc_status': status.name if status else 'OK'}
             results.append(record)
@@ -74,4 +74,33 @@ for name, streaming, responses, should_error in (
     finally:
         server.stop(0).wait()
 assert len(results) == 14
-print('PASS: fourteen real gRPC fixtures; no generated tool was executed.')
+
+# A first-token stop is not a malformed tool block and must never consume the
+# private correction budget or publish a partial call.
+for streaming in (False, True):
+    backend = Backend([fixture.VALID, fixture.VALID])
+    backend.stop_ids = {99}
+    def stop_on_first_token(*args):
+        yield 99
+    backend._generate = stop_on_first_token
+    server = grpc.server(ThreadPoolExecutor(max_workers=2))
+    rpc.add_BackendServicer_to_server(backend, server)
+    port = server.add_insecure_port('127.0.0.1:0')
+    server.start()
+    try:
+        with grpc.insecure_channel(f'127.0.0.1:{port}') as channel:
+            stub = rpc.BackendStub(channel)
+            opts = pb.PredictOptions(Prompt='Synthetic stop regression', Tools=fixture.TOOLS, Tokens=50)
+            try:
+                if streaming:
+                    list(stub.PredictStream(opts, timeout=5))
+                else:
+                    stub.Predict(opts, timeout=5)
+                raise AssertionError('first-token stop was accepted')
+            except grpc.RpcError as exc:
+                assert exc.code() == grpc.StatusCode.FAILED_PRECONDITION
+                assert 'BRIDGE_ZERO_TOKEN_STOP' in exc.details()
+            assert len(backend.prompts) == 1
+    finally:
+        server.stop(0).wait()
+print('PASS: fourteen real gRPC fixtures and two zero-token stop fixtures; no generated tool was executed.')
