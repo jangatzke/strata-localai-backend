@@ -1,0 +1,29 @@
+name: Qwen3.8-Flash-Next-Deep
+backend: strata-deep
+# Engine args and paths live in /srv/strata-localai-backend-deep/strata-backend.json.
+context_size: 128000
+concurrency_groups:
+  - rx7900-vram
+  - rx7900-vram-flash
+threads: 8
+parameters:
+  model: Qwen3.8-Flash-Next-Deep
+
+# LocalAI's chat template receives .Input (joined, already rendered messages),
+# not .messages. A per-message ChatML frame belongs in chat_message.
+# The bridge converts history markers to the native_xml tool dialect.
+template:
+  use_tokenizer_template: false
+  join_chat_messages_by_character: ""
+  multimodal: '{{ range .Images }}<|vision_start|><|image_pad|><|vision_end|>{{ end }}{{ .Text }}'
+  chat_message: |
+    {{ if eq .RoleName "tool" }}<|im_start|>user
+    <tool_response>
+    {{ .Content }}
+    </tool_response><|im_end|>{{ else }}<|im_start|>{{ .RoleName }}
+    {{ .Content }}
+    {{ if .FunctionCall }}{{ range .FunctionCall }}<bridge_tool_history>
+    {"name": "{{ .FunctionCall.Name }}", "arguments": {{ .FunctionCall.Arguments }}}
+    </bridge_tool_history>{{ end }}{{ end }}<|im_end|>{{ end }}
+  chat: |
+    {{ .Input }}<|im_start|>assistant
