@@ -1,7 +1,7 @@
 name: Qwen3.8-Flash-Next-Deep
 backend: strata-deep
 # Engine args and paths live in /srv/strata-localai-backend-deep/strata-backend.json.
-context_size: 128000
+context_size: 200000
 concurrency_groups:
   - rx7900-vram
   - rx7900-vram-flash
