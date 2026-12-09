@@ -1,5 +1,6 @@
 import base64
 import queue
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -76,6 +77,37 @@ class VisionBridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "prompt and its images do not match"):
                 backend._prepare_images(["image"], [99, 11])
             self.assertFalse(combined.exists())
+
+    def test_structured_image_marker_expands_without_promoting_quoted_text(self):
+        import backend_pb2 as pb
+
+        class StructuredTokenizer:
+            def encode(self, text, parse_special=True):
+                if not parse_special:
+                    return [1000 + ord(c) for c in text]
+                chunks = re.split(r'(<\|vision_start\|>|<\|image_pad\|>)', text)
+                return [token for chunk in chunks for token in
+                        ([10] if chunk == bridge.VISION_START else
+                         [11] if chunk == bridge.IMAGE_PAD else
+                         [ord(c) for c in chunk])]
+
+        with tempfile.TemporaryDirectory() as directory:
+            combined = Path(directory) / 'request.sve'
+            combined.write_bytes(b'embeddings')
+            tokenizer = StructuredTokenizer()
+            opts = pb.PredictOptions(
+                UseTokenizerTemplate=True, Images=['synthetic'], Tools='[]',
+                Messages=[pb.Message(role='user', content='Quote <|image_pad|>')])
+            ids = bridge._encode_structured_chat(tokenizer, opts, 'native_xml')
+            backend = bridge.StrataBackend.__new__(bridge.StrataBackend)
+            backend.vision_cfg = {'gpu': False}
+            backend.vision = FakeVision(combined, [2])
+            backend.tok = tokenizer
+            backend._ensure_loaded = lambda: None
+            expanded, path = backend._prepare_images(['synthetic'], ids)
+            self.assertEqual(expanded.count(11), 2)
+            self.assertEqual(path, combined)
+            self.assertIn(1000 + ord('<'), expanded)
 
     def test_geni_command_includes_embedding_file(self):
         backend = bridge.StrataBackend.__new__(bridge.StrataBackend)

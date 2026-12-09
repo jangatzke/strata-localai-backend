@@ -2,6 +2,7 @@
 import ast
 import codecs
 import contextlib
+import html
 import io
 import json
 import re
@@ -16,12 +17,13 @@ SOURCE = Path(__file__).with_name('strata_grpc_backend.py')
 MODULE = ast.parse(SOURCE.read_text())
 backend = next(n for n in MODULE.body if isinstance(n, ast.ClassDef) and n.name == 'StrataBackend')
 nodes = [n for n in MODULE.body if getattr(n, 'name', '') in
-         ('_native_tool_history', 'ToolFormatError', 'ZeroTokenStopError', 'ToolCallStreamParser', '_tool_system_block', '_generation_limit')]
-nodes += [n for n in backend.body if getattr(n, 'name', '') in ('_stream', 'Predict', 'PredictStream')]
+         ('_native_tool_history', '_encode_structured_chat', 'ToolFormatError', 'ZeroTokenStopError', 'ToolCallStreamParser', '_tool_system_block', '_generation_limit')]
+nodes += [n for n in backend.body if getattr(n, 'name', '') in ('_stream', 'Predict', 'PredictStream', 'TokenizeString')]
 PB = SimpleNamespace(Reply=lambda **kw: SimpleNamespace(**kw),
                      ChatDelta=lambda **kw: SimpleNamespace(**kw),
-                     ToolCallDelta=lambda **kw: SimpleNamespace(**kw))
-NS = dict(json=json, re=re, codecs=codecs, time=time, uuid=uuid, pb=PB,
+                     ToolCallDelta=lambda **kw: SimpleNamespace(**kw),
+                     TokenizationResponse=lambda **kw: SimpleNamespace(**kw))
+NS = dict(json=json, re=re, html=html, codecs=codecs, time=time, uuid=uuid, pb=PB,
           grpc=SimpleNamespace(StatusCode=SimpleNamespace(INTERNAL='INTERNAL', FAILED_PRECONDITION='FAILED_PRECONDITION')),
           EngineError=RuntimeError,
           IM_START='<|' + 'im_start' + '|>', IM_END='<|' + 'im_end' + '|>')
@@ -45,6 +47,7 @@ class Probe:
     _stream = NS['_stream']
     Predict = NS['Predict']
     PredictStream = NS['PredictStream']
+    TokenizeString = NS['TokenizeString']
     gen_lock = contextlib.nullcontext()
     stop_ids = set()
     think_close_ids = {0}

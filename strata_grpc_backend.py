@@ -20,6 +20,7 @@ import argparse
 import base64
 import codecs
 import hashlib
+import html
 import io
 import json
 import os
@@ -807,6 +808,96 @@ def _native_tool_history(prompt, dialect='native_xml'):
 
     return re.sub(re.escape(IM_START) + r'assistant\n(.*?)' + re.escape(IM_END),
                   frame, prompt, flags=re.DOTALL)
+
+
+def _encode_structured_chat(tokenizer, options, dialect='native_xml', assistant_think=True):
+    """Frame trusted gRPC message roles; tokenize all message bodies as data."""
+    messages = list(options.Messages)
+    if not messages:
+        raise ValueError('Structured chat requires messages')
+    if any(msg.role == 'function' for msg in messages):
+        # LocalAI 52d9ecac drops assistant FunctionCall in ToProto; no
+        # faithful legacy function/result round trip is possible over gRPC.
+        raise ValueError('Legacy function history unsupported by structured chat')
+    ids = []
+
+    def structural(text):
+        ids.extend(tokenizer.encode(text, parse_special=True))
+
+    def data(text):
+        if text:
+            ids.extend(tokenizer.encode(text, parse_special=False))
+
+    tools_text = _tool_system_block(options.Tools or '', dialect)
+    images = list(getattr(options, 'Images', ()) or ())
+    if images and (len(messages) != 1 or messages[0].role != 'user'):
+        # LocalAI 52d9ecac aggregates images across ALL message roles; the
+        # gRPC Message has no image counts or source. Only a sole user message
+        # makes their origin unambiguous. Never reassign another turn's image.
+        raise ValueError('Structured chat cannot attribute images to a user turn')
+    image_prefix = ('<|vision_start|><|image_pad|><|vision_end|>' * len(images))
+    system_contents = [msg.content for msg in messages if msg.role == 'system']
+    if system_contents or tools_text:
+        # Merge all trusted system turns ahead of chat history. Qwen's ChatML
+        # accepts one initial system frame, not adjacent or late system frames.
+        structural(IM_START + 'system\n')
+        for index, content in enumerate(system_contents):
+            if index:
+                data('\n\n')
+            data(content)
+        if tools_text:
+            if system_contents:
+                data('\n\n')
+            data(tools_text)
+        structural(IM_END)
+    for index, msg in enumerate(messages):
+        role = msg.role
+        if role not in ('system', 'user', 'assistant', 'tool'):
+            raise ValueError('Unsupported structured chat role')
+        if role == 'system':
+            continue
+        if role == 'tool':
+            structural(IM_START + 'user\n<tool_response>\n')
+            # This wrapper is model-facing text, not just token boundaries.
+            # Escape payload markup so it cannot impersonate a sibling call.
+            data(html.escape(msg.content, quote=False))
+            structural('\n</tool_response>' + IM_END)
+            continue
+        structural(IM_START + role + '\n' +
+                   (image_prefix if role == 'user' and images else ''))
+        data(msg.content)
+        if role == 'assistant' and msg.tool_calls:
+            try:
+                calls = json.loads(msg.tool_calls)
+                if not isinstance(calls, list):
+                    raise ValueError
+                for call in calls:
+                    fn = call['function']
+                    name = fn['name']
+                    args = fn.get('arguments', '{}')
+                    if isinstance(args, str):
+                        args = json.loads(args)
+                    if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_][\w.-]*', name)
+                            or not isinstance(args, dict) or
+                            any(not isinstance(k, str) or not re.fullmatch(r'[A-Za-z_][\w.-]*', k)
+                                for k in args)):
+                        raise ValueError
+                    if dialect == 'native_xml':
+                        body = '<tool_call>\n<function=' + name + '>\n'
+                        for key, value in args.items():
+                            rendered = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                            body += '<parameter=' + key + '>\n' + html.escape(rendered, quote=False) + '\n</parameter>\n'
+                        body += '</function>\n</tool_call>'
+                    else:
+                        body = '<tool_call>\n' + json.dumps({'name': name, 'arguments': args}, ensure_ascii=False) + '\n</tool_call>'
+                    data(body)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise ToolFormatError('Invalid structured tool history') from None
+        structural(IM_END)
+    structural(IM_START + 'assistant\n')
+    if dialect == 'native_xml' and assistant_think:
+        structural('<think>\n')
+    return ids
 
 
 class ToolCallStreamParser:
@@ -1691,9 +1782,12 @@ class StrataBackend(pb_grpc.BackendServicer):
                 raise EngineError("request cancelled")
         check_active()
         dialect = getattr(self, 'cfg', {}).get('tool_call_format', 'json')
+        structured_turn = bool(getattr(o, 'UseTokenizerTemplate', False))
+        if structured_turn and not getattr(o, 'Messages', None):
+            raise ValueError('Structured chat requires messages')
         if streaming and not _transaction and _tool_system_block(o.Tools or "", dialect):
             progressive = bool(getattr(self, 'cfg', {}).get('stream_tool_text', False))
-            original = retry_prompt if retry_prompt is not None else o.Prompt
+            original = None if structured_turn else retry_prompt if retry_prompt is not None else o.Prompt
             reminder = (
                 "I did not produce a valid tool call." + IM_END + "\n" +
                 IM_START + "user\n" +
@@ -1711,6 +1805,7 @@ class StrataBackend(pb_grpc.BackendServicer):
                     turn = self._stream(
                         o, streaming=True, retry_count=attempt,
                         retry_prompt=(original if attempt == retry_count else
+                                      (reminder, retry_hint) if structured_turn else
                                       original + reminder + retry_hint + IM_END + "\n" +
                                       IM_START + "assistant\n"),
                         _transaction=True, context=context)
@@ -1743,23 +1838,45 @@ class StrataBackend(pb_grpc.BackendServicer):
                 yield from pending
                 return
         self._check_identity(o.ModelIdentity)
-        prompt = retry_prompt if retry_prompt is not None else o.Prompt
-        if '<bridge_tool_history>' in prompt:
-            prompt = _native_tool_history(prompt, dialect)
-        tools_text = _tool_system_block(o.Tools or "", dialect)
-        if tools_text:
-            # merge the tools into the FIRST system frame: a second adjacent
-            # system frame makes Qwen3 emit im_end as its first token
-            head = IM_START + "system"
-            end = prompt.find(IM_END) if prompt.startswith(head) else -1
-            if end != -1:
-                prompt = prompt[:end] + "\n\n" + tools_text + prompt[end:]
-            else:
-                prompt = head + "\n" + tools_text + IM_END + "\n" + prompt
-        if dialect == 'native_xml' and prompt.rstrip('\n').endswith(IM_START + 'assistant'):
-            prompt = prompt.rstrip('\n') + '\n<think>\n'
-        print(f"[strata-backend] prompt chars={len(prompt)}", flush=True)
-        ids = self.tok.encode(prompt, parse_special=True)
+        if structured_turn:
+            if retry_prompt is not None and not isinstance(retry_prompt, tuple):
+                raise ValueError('Structured retry must be bridge-owned')
+            ids = _encode_structured_chat(self.tok, o, dialect,
+                                          assistant_think=retry_prompt is None)
+            if retry_prompt is not None:
+                reminder_text, feedback = retry_prompt
+                # Only bridge-owned framing gets special-token treatment.
+                # Schema-derived feedback remains data even if it quotes tags.
+                ids.extend(self.tok.encode(reminder_text, parse_special=True))
+                if feedback:
+                    ids.extend(self.tok.encode(feedback, parse_special=False))
+                ids.extend(self.tok.encode(IM_END + '\n' + IM_START + 'assistant\n',
+                                           parse_special=True))
+                if dialect == 'native_xml':
+                    ids.extend(self.tok.encode('<think>\n', parse_special=True))
+            prompt = (IM_START + 'assistant\n' +
+                      ('<think>\n' if dialect == 'native_xml' else ''))
+            prompt_chars = (sum(len(m.content) for m in o.Messages) +
+                            sum(map(len, retry_prompt or ())))
+        else:
+            prompt = retry_prompt if retry_prompt is not None else o.Prompt
+            if '<bridge_tool_history>' in prompt:
+                prompt = _native_tool_history(prompt, dialect)
+            tools_text = _tool_system_block(o.Tools or "", dialect)
+            if tools_text:
+                # merge the tools into the FIRST system frame: a second adjacent
+                # system frame makes Qwen3 emit im_end as its first token
+                head = IM_START + "system"
+                end = prompt.find(IM_END) if prompt.startswith(head) else -1
+                if end != -1:
+                    prompt = prompt[:end] + "\n\n" + tools_text + prompt[end:]
+                else:
+                    prompt = head + "\n" + tools_text + IM_END + "\n" + prompt
+            if dialect == 'native_xml' and prompt.rstrip('\n').endswith(IM_START + 'assistant'):
+                prompt = prompt.rstrip('\n') + '\n<think>\n'
+            ids = self.tok.encode(prompt, parse_special=True)
+            prompt_chars = len(prompt)
+        print(f"[strata-backend] prompt chars={prompt_chars}", flush=True)
         embeddings = None
         images = list(getattr(o, "Images", ()) or ())
         if images:
@@ -2176,6 +2293,8 @@ class StrataBackend(pb_grpc.BackendServicer):
         except ToolFormatError as e:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION,
                           'BRIDGE_TOOL_TURN_EXHAUSTED: ' + str(e))
+        except ValueError as e:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
         except Exception as e:
             context.abort(grpc.StatusCode.INTERNAL, str(e))
 
@@ -2187,11 +2306,20 @@ class StrataBackend(pb_grpc.BackendServicer):
         except ToolFormatError as e:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION,
                           'BRIDGE_TOOL_TURN_EXHAUSTED: ' + str(e))
+        except ValueError as e:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
         except Exception as e:
             context.abort(grpc.StatusCode.INTERNAL, str(e))
 
     def TokenizeString(self, request, context):
-        tokens = self.tok.encode(request.Prompt, parse_special=True)
+        if getattr(request, 'UseTokenizerTemplate', False):
+            if not getattr(request, 'Messages', None):
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION,
+                              'Structured chat requires messages')
+            dialect = getattr(self, 'cfg', {}).get('tool_call_format', 'json')
+            tokens = _encode_structured_chat(self.tok, request, dialect)
+        else:
+            tokens = self.tok.encode(request.Prompt, parse_special=True)
         return pb.TokenizationResponse(length=len(tokens), tokens=tokens)
 
     def Detokenize(self, request, context):
