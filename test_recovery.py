@@ -85,6 +85,27 @@ class RecoveryTests(unittest.TestCase):
         self.redirect.__enter__()
     def tearDown(self):
         self.redirect.__exit__(None, None, None)
+    def test_native_eos_without_tool_call_logs_content_free_diagnostic(self):
+        class EosProbe(Probe):
+            stop_ids = {248046}
+            def _generate(self, *args):
+                self.chunks = [x.encode('utf-8') for x in 'PRIVATE-NEXT-STEP:']
+                yield 0
+                yield from range(1, len(self.chunks) + 1)
+                yield 248046
+        p = EosProbe([], size=1)
+        replies = list(p.PredictStream(options(), Context()))
+        calls, content = flatten(replies)
+        self.assertEqual(calls, [])
+        self.assertEqual(content, 'PRIVATE-NEXT-STEP:')
+        line = next(line for line in self.capture.getvalue().splitlines()
+                    if '[DIAG-turn-eos-20261209]' in line)
+        self.assertIn('native_stop=248046', line)
+        self.assertIn('content_chars=18', line)
+        self.assertIn('ends_colon=True', line)
+        self.assertIn('raw_tool_marker=False', line)
+        self.assertNotIn('PRIVATE-NEXT-STEP', line)
+
     def test_prose_before_rejection_is_discarded_at_every_chunk_size(self):
         for size in (1, 7, 4096):
             p = Probe(['Discard this preamble.\n' + INVALID, VALID], size)

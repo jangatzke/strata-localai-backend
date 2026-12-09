@@ -1954,6 +1954,7 @@ class StrataBackend(pb_grpc.BackendServicer):
         with _Permit():
             gen = None
             generation_complete = False
+            native_stop_tid = None
             # slot_ref is filled by batch_generate when this request wins an
             # engine batch slot; _stream uses it to tag stop-ID completions.
             slot_ref = {"slot": None}
@@ -1991,6 +1992,7 @@ class StrataBackend(pb_grpc.BackendServicer):
                         started_text = False
                         continue
                     if tid in self.stop_ids:
+                        native_stop_tid = tid
                         # The slot tag lets the monitor attribute this exact
                         # completion; untagged stays for the solo/serial path.
                         slot_tag = (f" slot {slot_ref['slot']}"
@@ -2087,6 +2089,17 @@ class StrataBackend(pb_grpc.BackendServicer):
                               if validation_hint and invalid_seen else
                               'Invalid, empty or incomplete tool turn; no calls published')
                     raise ToolFormatError(detail)
+                if tool_specs and tc_index == 0 and cd_content.strip():
+                    # Temporary, content-free evidence for agent turns that
+                    # end in prose despite having executable tools available.
+                    print('[DIAG-turn-eos-20261209] '
+                          f'native_stop={native_stop_tid} prompt_tokens={len(ids)} '
+                          f'generated_tokens={tok_idx} content_chars={len(cd_content)} '
+                          f'reason_chars={len(cd_reason)} '
+                          f'ends_colon={cd_content.rstrip().endswith(":")} '
+                          f'raw_tool_marker={"<tool_call>" in raw or "<function=" in raw} '
+                          f'inside_think={inside_think} post_think={post_think}',
+                          flush=True)
                 if deferred_tools:
                     # The whole turn has passed suffix/rejection validation.
                     # No executable call was published while it could change.
