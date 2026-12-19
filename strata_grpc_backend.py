@@ -1536,24 +1536,26 @@ class StrataBackend(pb_grpc.BackendServicer):
         return expanded, combined
 
     def _sampling_keys(self, o) -> str:
+        from qwen38_sampling import sampling
+        temperature, top_p, presence = sampling(getattr(self, "cfg", {}), o)
         keys = ""
-        if o.Temperature > 0:                       # 0 / absent = engine default (greedy)
-            keys += f" temperature={float(o.Temperature)!r}"
-        if 0 < o.TopP < 1:
-            keys += f" top_p={float(o.TopP)!r}"
+        if temperature > 0:                       # 0 / absent = engine default (greedy)
+            keys += f" temperature={float(temperature)!r}"
+        if 0 < top_p < 1:
+            keys += f" top_p={float(top_p)!r}"
         if o.TopK > 0:
             keys += f" top_k={int(o.TopK)}"
         if o.MinP > 0:
             keys += f" min_p={float(o.MinP)!r}"
         rp_on = o.Penalty not in (0.0, 1.0)
         pf_on = o.FrequencyPenalty != 0.0
-        pp_on = o.PresencePenalty != 0.0
+        pp_on = presence != 0.0
         if rp_on:
             keys += f" penalty_repeat={float(o.Penalty)!r}"
         if pf_on:
             keys += f" penalty_freq={float(o.FrequencyPenalty)!r}"
         if pp_on:
-            keys += f" penalty_present={float(o.PresencePenalty)!r}"
+            keys += f" penalty_present={float(presence)!r}"
         if rp_on or pf_on or pp_on:
             # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
             keys += " penalty_last_n=64"
@@ -1720,6 +1722,8 @@ class StrataBackend(pb_grpc.BackendServicer):
                 yield from pending
                 return
         self._check_identity(o.ModelIdentity)
+        from qwen38_sampling import DIRECT_PREFIX, chat_prefix
+        prefix = chat_prefix(getattr(self, 'cfg', {}), o)
         prompt = retry_prompt if retry_prompt is not None else o.Prompt
         if '<bridge_tool_history>' in prompt:
             prompt = _native_tool_history(prompt, dialect)
@@ -1734,7 +1738,7 @@ class StrataBackend(pb_grpc.BackendServicer):
             else:
                 prompt = head + "\n" + tools_text + IM_END + "\n" + prompt
         if dialect == 'native_xml' and prompt.rstrip('\n').endswith(IM_START + 'assistant'):
-            prompt = prompt.rstrip('\n') + '\n<think>\n'
+            prompt = prompt.rstrip('\n') + '\n' + prefix
         print(f"[strata-backend] prompt chars={len(prompt)}", flush=True)
         ids = self.tok.encode(prompt, parse_special=True)
         embeddings = None
@@ -1754,7 +1758,7 @@ class StrataBackend(pb_grpc.BackendServicer):
         raw = ""             # everything decoded so far, unmodified
         raw_sent = 0         # bytes of `raw` already sent as message deltas
         n = 0                # deltas yielded
-        post_think = False   # True after the thinking close token
+        post_think = prefix == DIRECT_PREFIX and prompt.endswith(DIRECT_PREFIX)
         inside_think = prompt.endswith('<think>\n') # native prefix is already inside thinking
         started_text = False # False until the first non-newline char in the current phase
         cd_reason = ""       # reasoning routed via chat deltas
