@@ -108,6 +108,29 @@ Also check two distinct exact-marker text prompts back-to-back, an image with de
 
 Service status: `systemctl status strata-localai-backend`. Logs: `journalctl -u strata-localai-backend -f` and the JSON's engine `log` path. The first request loads the model and can take tens of seconds or minutes. The code allows up to 1200 seconds for engine READY and a 3600-second generation ceiling; client/proxy timeouts can be shorter.
 
+## Qwen3.8 mode-aware chat sampling
+
+Deploy `qwen38_sampling.py` beside `strata_grpc_backend.py` **as a pair**.
+Run `./venv/bin/python -m unittest test_qwen38_sampling` with the generated protobuf stubs.
+For the five native XML chat IDs listed in that module the bridge follows the
+[Qwen3.8 chat template and sampling profiles](https://huggingface.co/Qwen/Qwen3.8-Flash-Next#best-practices).
+LocalAI forwards `metadata.enable_thinking` as a string. `false` prefills an empty,
+closed reasoning block and starts in visible content. `true` opens a reasoning
+block. Without a flag, effort `none` selects direct answers; otherwise thinking is on.
+
+LocalAI 7b404ac merges the instruct profile into both modes before gRPC. For
+thinking only, the bridge replaces its exact temperature 0.7, top-p 0.8 and
+presence penalty 1.5 independently with 1.0, 0.95 and 0. Other values (including
+explicit greedy decoding), top-k, min-p, repetition penalty and seed pass through.
+With no overrides the latter sampling defaults are top-k 20, min-p 0 and repeat 1.
+Direct mode keeps LocalAI's values. Check this mapping again after LocalAI upgrades.
+
+At the gRPC boundary explicit values equal to family defaults are indistinguishable
+from omitted ones. To keep even those values, send `"metadata":{"strata_sampling":"passthrough"}`.
+This bypasses the numeric correction, not the chat template, and cannot restore
+values already discarded by LocalAI. LocalAI traces show pre-correction values;
+inspect the actual bridge generation keys to verify the engine request.
+
 ## Generation and tool contract
 
 - A positive client `max_tokens` is used as the generation budget. When omitted/non-positive, the bridge uses remaining engine context minus an eight-token safety margin instead of imposing a fixed 4096-token default. For an omitted/non-positive limit, insufficient context is rejected; positive client limits are passed through without a bridge-side context-capacity check. Reasoning and tool text count toward the budget.
