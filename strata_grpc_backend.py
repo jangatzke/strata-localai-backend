@@ -810,7 +810,7 @@ def _native_tool_history(prompt, dialect='native_xml'):
                   frame, prompt, flags=re.DOTALL)
 
 
-def _encode_structured_chat(tokenizer, options, dialect='native_xml', assistant_think=True):
+def _encode_structured_chat(tokenizer, options, dialect='native_xml', assistant_prefix='<think>\n'):
     """Frame trusted gRPC message roles; tokenize all message bodies as data."""
     messages = list(options.Messages)
     if not messages:
@@ -895,8 +895,8 @@ def _encode_structured_chat(tokenizer, options, dialect='native_xml', assistant_
                 raise ToolFormatError('Invalid structured tool history') from None
         structural(IM_END)
     structural(IM_START + 'assistant\n')
-    if dialect == 'native_xml' and assistant_think:
-        structural('<think>\n')
+    if dialect == 'native_xml' and assistant_prefix:
+        structural(assistant_prefix)
     return ids
 
 
@@ -1630,24 +1630,26 @@ class StrataBackend(pb_grpc.BackendServicer):
         return expanded, combined
 
     def _sampling_keys(self, o) -> str:
+        from qwen38_sampling import sampling, thinking
+        temperature, top_p, presence = sampling(getattr(self, "cfg", {}), o)
         keys = ""
-        if o.Temperature > 0:                       # 0 / absent = engine default (greedy)
-            keys += f" temperature={float(o.Temperature)!r}"
-        if 0 < o.TopP < 1:
-            keys += f" top_p={float(o.TopP)!r}"
+        if temperature > 0:                       # 0 / absent = engine default (greedy)
+            keys += f" temperature={float(temperature)!r}"
+        if 0 < top_p < 1:
+            keys += f" top_p={float(top_p)!r}"
         if o.TopK > 0:
             keys += f" top_k={int(o.TopK)}"
         if o.MinP > 0:
             keys += f" min_p={float(o.MinP)!r}"
         rp_on = o.Penalty not in (0.0, 1.0)
         pf_on = o.FrequencyPenalty != 0.0
-        pp_on = o.PresencePenalty != 0.0
+        pp_on = presence != 0.0
         if rp_on:
             keys += f" penalty_repeat={float(o.Penalty)!r}"
         if pf_on:
             keys += f" penalty_freq={float(o.FrequencyPenalty)!r}"
         if pp_on:
-            keys += f" penalty_present={float(o.PresencePenalty)!r}"
+            keys += f" penalty_present={float(presence)!r}"
         if rp_on or pf_on or pp_on:
             # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
             keys += " penalty_last_n=64"
@@ -1666,7 +1668,8 @@ class StrataBackend(pb_grpc.BackendServicer):
             if int(loop_passes) not in ((1, loaded) if loaded >= 2 else (1,)):
                 raise ValueError("loop_passes must be 1 or the loaded engine's loop_passes")
             keys += f" loop_passes={int(loop_passes)}"
-        elif self.cfg.get("loop_direct_t1") is True and metadata.get("enable_thinking") == "false":
+        elif self.cfg.get("loop_direct_t1") is True and (
+                metadata.get("enable_thinking") == "false" or thinking(self.cfg, o) is False):
             # --loop-direct-t1 semantics (Strata server.py): a non-thinking request
             # runs the stock single-pass path unless it set loop_passes itself.
             self._ensure_loaded()  # INFO loop_passes is only known after READY.
@@ -1838,11 +1841,13 @@ class StrataBackend(pb_grpc.BackendServicer):
                 yield from pending
                 return
         self._check_identity(o.ModelIdentity)
+        from qwen38_sampling import DIRECT_PREFIX, chat_prefix
+        prefix = chat_prefix(getattr(self, 'cfg', {}), o)
         if structured_turn:
             if retry_prompt is not None and not isinstance(retry_prompt, tuple):
                 raise ValueError('Structured retry must be bridge-owned')
             ids = _encode_structured_chat(self.tok, o, dialect,
-                                          assistant_think=retry_prompt is None)
+                                          assistant_prefix=prefix if retry_prompt is None else '')
             if retry_prompt is not None:
                 reminder_text, feedback = retry_prompt
                 # Only bridge-owned framing gets special-token treatment.
@@ -1853,9 +1858,9 @@ class StrataBackend(pb_grpc.BackendServicer):
                 ids.extend(self.tok.encode(IM_END + '\n' + IM_START + 'assistant\n',
                                            parse_special=True))
                 if dialect == 'native_xml':
-                    ids.extend(self.tok.encode('<think>\n', parse_special=True))
+                    ids.extend(self.tok.encode(prefix, parse_special=True))
             prompt = (IM_START + 'assistant\n' +
-                      ('<think>\n' if dialect == 'native_xml' else ''))
+                      (prefix if dialect == 'native_xml' else ''))
             prompt_chars = (sum(len(m.content) for m in o.Messages) +
                             sum(map(len, retry_prompt or ())))
         else:
@@ -1873,7 +1878,7 @@ class StrataBackend(pb_grpc.BackendServicer):
                 else:
                     prompt = head + "\n" + tools_text + IM_END + "\n" + prompt
             if dialect == 'native_xml' and prompt.rstrip('\n').endswith(IM_START + 'assistant'):
-                prompt = prompt.rstrip('\n') + '\n<think>\n'
+                prompt = prompt.rstrip('\n') + '\n' + prefix
             ids = self.tok.encode(prompt, parse_special=True)
             prompt_chars = len(prompt)
         print(f"[strata-backend] prompt chars={prompt_chars}", flush=True)
@@ -1894,7 +1899,7 @@ class StrataBackend(pb_grpc.BackendServicer):
         raw = ""             # everything decoded so far, unmodified
         raw_sent = 0         # bytes of `raw` already sent as message deltas
         n = 0                # deltas yielded
-        post_think = False   # True after the thinking close token
+        post_think = prefix == DIRECT_PREFIX and prompt.endswith(DIRECT_PREFIX)
         inside_think = prompt.endswith('<think>\n') # native prefix is already inside thinking
         started_text = False # False until the first non-newline char in the current phase
         cd_reason = ""       # reasoning routed via chat deltas
@@ -2317,7 +2322,9 @@ class StrataBackend(pb_grpc.BackendServicer):
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION,
                               'Structured chat requires messages')
             dialect = getattr(self, 'cfg', {}).get('tool_call_format', 'json')
-            tokens = _encode_structured_chat(self.tok, request, dialect)
+            from qwen38_sampling import chat_prefix
+            tokens = _encode_structured_chat(self.tok, request, dialect,
+                                              assistant_prefix=chat_prefix(getattr(self, 'cfg', {}), request))
         else:
             tokens = self.tok.encode(request.Prompt, parse_special=True)
         return pb.TokenizationResponse(length=len(tokens), tokens=tokens)
